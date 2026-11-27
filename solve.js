@@ -362,13 +362,20 @@ function bounds(a, n, b, m, idCount) {
 /** The most entries a distTable keeps (the rows of d = 0 .. D hold (D + 1)(D + 2) / 2). */
 const TABLE_MAX = 1 << 23;
 
-/** One row d of distTable into rows[w..]: returns the next w, negated less one when the end is reached. */
+/**
+ * One row d of distTable into rows[w..]: returns the next w, negated less one when the end is reached. v[off + k]
+ * holds row d - 1 on diagonals -(d - 1)..d - 1, with -2 just below them and -1 just above, so k = -d takes the
+ * insertion and k = d the deletion without a test.
+ */
 function distRow(v, rows, w, d, off, p, n, q, m) {
   let done = false;
+  let r = v[off - d - 1];
   for (let k = -d; k <= d; k += 2) {
-    let x;
-    if (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) x = v[off + k + 1];
-    else x = v[off + k - 1] + 1;
+    const ad = v[off + k + 1];
+    let x = r + 1; // x = max(r + 1, ad), without a branch
+    const t = ad - x;
+    x += t & ~(t >> 31);
+    r = ad;
     let y = x - k;
     while (x < n && y < m && p[x] === q[y]) {
       x++;
@@ -378,6 +385,8 @@ function distRow(v, rows, w, d, off, p, n, q, m) {
     rows[w++] = x;
     if (x >= n && y >= m) done = true;
   }
+  v[off - d - 2] = -2;
+  v[off + d + 2] = -1;
   return done ? -w - 1 : w;
 }
 
@@ -390,8 +399,9 @@ function distTable(p, q) {
   const n = p.length;
   const m = q.length;
   const off = n + m + 2;
-  const v = new Int32Array(2 * off + 2);
-  v[off + 1] = 0; // row 0's diagonal 0 starts at x = 0 (read as diagonal 1 of a row -1)
+  const v = new Int32Array(2 * off + 4);
+  v[off - 1] = -2; // row 0 reads diagonal 1 of a row -1 as its start, x = 0
+  v[off + 1] = 0;
   let rows = new Int32Array(4096);
   let w = 0;
   for (let d = 0; ; d++) {
@@ -420,7 +430,7 @@ function distAt(t, u, v) {
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
     const d = dmin + 2 * mid;
-    if (rows[(d * (d + 1)) / 2 + ((k + d) >> 1)] >= u) hi = mid;
+    if (rows[((d * (d + 1)) >> 1) + ((k + d) >> 1)] >= u) hi = mid;
     else lo = mid + 1;
   }
   return dmin + 2 * lo;
