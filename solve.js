@@ -7,61 +7,48 @@
 //    (no move past either end, a diagonal with no move left is dropped). Each d's row of furthest points is kept, and
 //    the chosen path is traced back from the end instead of being built as linked lists while searching.
 // 4. The search skips cells that cannot matter, exactly (see search() for the proof): with U >= D an upper bound on
-//    the edit distance (the length of a real script: an increasing chain of lines unique in both texts, with every
-//    gap between chain lines diffed exactly) and h(P) <= g(P) a lower bound on the edits left from a point P to the
-//    end, a cell whose point P has d + h(P) > U is dropped like a dead diagonal. Every cell the reference's result
-//    depends on keeps its exact value, so the traced path is the reference's.
+//    the edit distance (the length of a real script) and h(P) <= g(P) a lower bound on the edits left from a point P
+//    to the end, a row keeps only the diagonals within U - d of the end's, and its outer cells whose points have
+//    d + h(P) > U are dropped like dead diagonals. Every cell the reference's result depends on keeps its exact
+//    value, so the traced path is the reference's.
+//
+// The code is cut into small functions, one loop each, so V8 compiles each hot loop on its own (the compiler's time
+// is CPU time too), and a small warm-up diff at the end of this module gives every branch its type feedback first.
 
 const CONTEXT = 3;
 
-let HIST = new Int32Array(1 << 21); // every row's furthest x, rows back to back
-let V = new Int32Array(1 << 16); // the current furthest x on each diagonal (index offset + k)
+let HIST = new Int32Array(1 << 20); // every row's furthest x, rows back to back, each padded with a -1 either side
+let V = new Int32Array(1 << 16); // scratch furthest points for distance()
 let ROWS = new Int32Array(3 << 13); // per d: [start of the row in HIST, its first diagonal, its entries]
+const ST = new Int32Array(4); // a row's outcome: [unused, first kept diagonal, last kept diagonal, end diagonal]
 
-/**
- * Both texts' lines as ids. Returns [idsA, idsB, partsA, partsB, bareA, bareB, idCount]: parts are the texts split at
- * "\n", bare whether a text's last line has no "\n". A last line with no newline never equals a line with one, so
- * it is keyed apart ("\n" + the line; no part holds a "\n").
- *
- * The old text's lines go through a Map. Most of the new text's lines equal the old line the two texts line up at,
- * so each is first compared with that line (and the one after), and only when neither is equal looked up; a line
- * found once in the old text then lines the texts up again just after it. Whatever lines up where, an id is only
- * ever taken from an equal line or from the Map, so the ids are the same.
- */
-function tokenize(oldText, newText) {
-  const pa = oldText.split('\n');
-  const pb = newText.split('\n');
-  const fa = pa.length - 1; // lines with a "\n"
-  const fb = pb.length - 1;
-  const bareA = pa[fa] !== '';
-  const bareB = pb[fb] !== '';
-  const na = bareA ? fa + 1 : fa;
-  const nb = bareB ? fb + 1 : fb;
-  const a = new Int32Array(na);
-  const b = new Int32Array(nb);
-  const map = new Map();
-  // once[id]: the old line holding the id when it is found there once, -2 when more often, -1 when never.
-  const once = new Int32Array(na + nb + 1);
+// ---------------------------------------------------------------- lines to ids
+
+/** The old text's lines (parts[0..count)) into ids; once[id] the line holding it when it is found once, else -2. */
+function idsOld(parts, count, ids, map, once) {
   let next = 0;
-  for (let i = 0; i < fa; i++) {
-    const s = pa[i];
+  for (let i = 0; i < count; i++) {
+    const s = parts[i];
     let id = map.get(s);
     if (id === undefined) {
       id = next++;
       map.set(s, id);
       once[id] = i;
     } else once[id] = -2;
-    a[i] = id;
+    ids[i] = id;
   }
-  if (bareA) {
-    const key = '\n' + pa[fa];
-    const id = next++;
-    map.set(key, id);
-    once[id] = -1;
-    a[fa] = id;
-  }
+  return next;
+}
+
+/**
+ * The new text's lines (pb[0..count)) into ids. Most equal the old line the texts line up at, so each is first
+ * compared with that line (and the one after), and only when neither is equal looked up; a line found once in the old
+ * text lines the texts up again just after it. An id is only ever taken from an equal line or from the Map, so
+ * wherever the texts line up, the ids are the same.
+ */
+function idsNew(pa, fa, a, pb, count, b, map, once, next) {
   let i = 0;
-  for (let j = 0; j < fb; j++) {
+  for (let j = 0; j < count; j++) {
     const s = pb[j];
     if (i < fa && pa[i] === s) {
       b[j] = a[i++];
@@ -80,25 +67,146 @@ function tokenize(oldText, newText) {
     } else if (once[id] >= 0) i = once[id] + 1;
     b[j] = id;
   }
+  return next;
+}
+
+/**
+ * Both texts' lines as ids. Returns [idsA, idsB, partsA, partsB, bareA, bareB, idCount]: parts are the texts split
+ * at "\n", bare whether a text's last line has no "\n". A last line with no newline never equals a line with one, so
+ * it is keyed apart ("\n" + the line; no part holds a "\n").
+ */
+function tokenize(oldText, newText) {
+  const pa = oldText.split('\n');
+  const pb = newText.split('\n');
+  const fa = pa.length - 1; // lines with a "\n"
+  const fb = pb.length - 1;
+  const bareA = pa[fa] !== '';
+  const bareB = pb[fb] !== '';
+  const a = new Int32Array(bareA ? fa + 1 : fa);
+  const b = new Int32Array(bareB ? fb + 1 : fb);
+  const map = new Map();
+  const once = new Int32Array(fa + fb + 3);
+  let next = idsOld(pa, fa, a, map, once);
+  if (bareA) {
+    map.set('\n' + pa[fa], next);
+    once[next] = -1;
+    a[fa] = next++;
+  }
+  next = idsNew(pa, fa, a, pb, fb, b, map, once, next);
   if (bareB) {
-    const key = '\n' + pb[fb];
-    let id = map.get(key);
-    if (id === undefined) id = next++;
-    b[fb] = id;
+    const id = map.get('\n' + pb[fb]);
+    b[fb] = id === undefined ? next++ : id;
   }
   return [a, b, pa, pb, bareA, bareB, next];
 }
 
-function growHist(need) {
-  let len = HIST.length;
-  while (len < need) len *= 2;
-  const h = new Int32Array(len);
-  h.set(HIST);
-  HIST = h;
-  return h;
+// ---------------------------------------------------------------- the bounds
+
+/** How many groups the ids in both texts but not anchors are split into, each with its own distance table. */
+const GROUPS = 3;
+/** The fields per position of bounds()' suffix arrays: [one-text-only, anchors, longest chain, group 0, 1, 2]. */
+const W = 6;
+/** The field a line of class c counts in (classes: 0 one text only, 1 anchor, 2 + g group g). */
+const FIELD = new Int32Array([0, 1, 3, 4, 5]);
+
+/** How many times each id occurs in s[0..n). */
+function counts(s, n, idCount) {
+  const c = new Int32Array(idCount);
+  for (let i = 0; i < n; i++) c[s[i]]++;
+  return c;
 }
 
-/** The edit distance of a[a0..a1) and b[b0..b1) (Myers, distance only). */
+/** The class of every id of b (ids of a alone stay 0) and, for anchors, where they sit in b. Returns the anchors. */
+function classify(b, m, ca, cb, cls, posB) {
+  let anchors = 0;
+  for (let j = 0; j < m; j++) {
+    const id = b[j];
+    const x = ca[id];
+    if (x === 0) continue;
+    if (x === 1 && cb[id] === 1) {
+      cls[id] = 1;
+      posB[id] = j;
+      anchors++;
+    } else cls[id] = 2 + (id % GROUPS);
+  }
+  return anchors;
+}
+
+/**
+ * SA's fields over a[i..n) for every i, and chainAt[j], the longest chain of anchor pairs starting at the anchor at
+ * b[j], by a Fenwick tree over b's positions (reversed) of the longest chain starting at or after a position.
+ */
+function suffixA(a, n, m, cls, posB, chainAt, SA) {
+  const fw = new Int32Array(m + 2);
+  for (let i = n - 1; i >= 0; i--) {
+    const s = (i + 1) * W;
+    const t = i * W;
+    SA[t] = SA[s];
+    SA[t + 1] = SA[s + 1];
+    SA[t + 2] = SA[s + 2];
+    SA[t + 3] = SA[s + 3];
+    SA[t + 4] = SA[s + 4];
+    SA[t + 5] = SA[s + 5];
+    const c = cls[a[i]];
+    if (c === 1) {
+      const j = posB[a[i]];
+      let best = 0;
+      for (let u = m - 1 - j; u > 0; u -= u & -u) if (fw[u] > best) best = fw[u];
+      const len = best + 1;
+      chainAt[j] = len;
+      for (let u = m - j; u <= m; u += u & -u) if (fw[u] < len) fw[u] = len;
+      SA[t + 1]++;
+      if (len > SA[t + 2]) SA[t + 2] = len;
+    } else SA[t + FIELD[c]]++;
+  }
+}
+
+/** SB's fields over b[j..m) for every j. */
+function suffixB(b, m, cls, chainAt, SB) {
+  for (let j = m - 1; j >= 0; j--) {
+    const s = (j + 1) * W;
+    const t = j * W;
+    SB[t] = SB[s];
+    SB[t + 1] = SB[s + 1];
+    SB[t + 2] = SB[s + 2];
+    SB[t + 3] = SB[s + 3];
+    SB[t + 4] = SB[s + 4];
+    SB[t + 5] = SB[s + 5];
+    const c = cls[b[j]];
+    if (c === 1) {
+      SB[t + 1]++;
+      if (chainAt[j] > SB[t + 2]) SB[t + 2] = chainAt[j];
+    } else SB[t + FIELD[c]]++;
+  }
+}
+
+/** The length of a real script: a longest anchor chain kept, each gap between two of its lines diffed exactly. */
+function chainUpper(a, n, b, m, cls, posB, chainAt, longest) {
+  let need = longest;
+  let pi = -1;
+  let pj = -1;
+  let upper = 0;
+  for (let i = 0; i < n && need > 0; i++) {
+    const id = a[i];
+    if (cls[id] !== 1) continue;
+    const j = posB[id];
+    if (j <= pj || chainAt[j] !== need) continue;
+    upper += distance(a, pi + 1, i, b, pj + 1, j);
+    pi = i;
+    pj = j;
+    need--;
+  }
+  return upper + distance(a, pi + 1, n, b, pj + 1, m);
+}
+
+/** The ids of s[0..n) of class c, last first (so a suffix of the text is a prefix of this). */
+function groupReversed(s, n, cls, c, len) {
+  const out = new Int32Array(len);
+  for (let i = n - 1, q = 0; i >= 0; i--) if (cls[s[i]] === c) out[q++] = s[i];
+  return out;
+}
+
+/** The edit distance of a[a0..a1) and b[b0..b1) (Myers, distance only), or a1 - a0 + b1 - b0 for a large gap. */
 function distance(a, a0, a1, b, b0, b1) {
   while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
     a0++;
@@ -111,7 +219,7 @@ function distance(a, a0, a1, b, b0, b1) {
   const n = a1 - a0;
   const m = b1 - b0;
   if (n === 0 || m === 0) return n + m;
-  // A large gap with nothing in common is costly to diff exactly; deleting and inserting it all is still a script.
+  // A large gap is costly to diff exactly; deleting and inserting it all is still a script.
   if (n * m > 4000000) return n + m;
   const off = n + m + 1;
   let v = V;
@@ -138,121 +246,62 @@ function distance(a, a0, a1, b, b0, b1) {
  * The lower bound h and the upper bound U for search() on a (n lines) and b (m lines), both with ids < idCount.
  * Returns null when the texts share too few unique lines for the bounds to pay.
  *
- * h(x, y) bounds the edit distance g of a[x..n) and b[y..m) from below. g = |A'| + |B'| - 2 LCS(A', B'). Split the
- * ids in three groups: those found in one text only (never matched), anchors (once in each text) and the rest. An
- * LCS's matches of a group form a common subsequence of the two texts' subsequences of that group's lines, so
- *   g >= OA[x] + OB[y] + gAnchor(MA[x], MB[y]) + gOther(RA[x], RB[y]),
- * where OA, MA, RA count a[x..n)'s lines of each group (OB, MB, RB b[y..m)'s), and gAnchor(u, v) is the edit distance
- * of the last u anchor lines of a and the last v of b (gOther the same for the other group). An anchor pair matched
- * is one of a chain, so gAnchor >= MA + MB - 2 min(LA, LB), LA (LB) the longest chain of anchor pairs in a[x..)
- * (b[y..)). gOther is read from a table of the reversed subsequences' furthest points (distTable), which stops at
- * their whole distance, so past it a weaker bound, |RA - RB|, can be the larger; h takes the larger.
+ * h(x, y) bounds the edit distance g of a[x..n) and b[y..m) from below. g = |A'| + |B'| - 2 LCS(A', B'). The ids
+ * fall in classes: found in one text only (never matched), anchors (once in each text), and the rest in GROUPS
+ * groups. An LCS's matches of a class form a common subsequence of the two texts' subsequences of that class's
+ * lines, so g is at least the sum over the classes of those subsequences' edit distances (each from the suffixes'
+ * starts):
+ *   - one text only: every line, O;
+ *   - anchors: a matched anchor pair is one of a chain, so at least M_A + M_B - 2 min(L_A, L_B), M the anchors in
+ *     the suffix and L the longest chain of anchor pairs in a[x..) (L_A) or b[y..) (L_B);
+ *   - each group: its distance read from a table of the reversed subsequences' furthest points (distTable), and at
+ *     least the gap |C_A - C_B| of its lines in the two suffixes (the table stops at the whole distance, past which
+ *     that gap can be the larger).
  *
- * U is the length of a real script: the longest anchor chain kept, each gap between two of its lines diffed exactly.
+ * U is the length of a real script (chainUpper).
  */
 function bounds(a, n, b, m, idCount) {
-  const ca = new Int32Array(idCount);
-  const cb = new Int32Array(idCount);
-  for (let i = 0; i < n; i++) ca[a[i]]++;
-  for (let j = 0; j < m; j++) cb[b[j]]++;
-  // Where each anchor id sits in b.
+  const ca = counts(a, n, idCount);
+  const cb = counts(b, m, idCount);
+  const cls = new Uint8Array(idCount);
   const posB = new Int32Array(idCount);
-  let anchors = 0;
-  for (let j = 0; j < m; j++) {
-    const id = b[j];
-    if (ca[id] === 1 && cb[id] === 1) {
-      posB[id] = j;
-      anchors++;
-    }
-  }
-  if (anchors * 4 < n + m) return null;
-  const OA = new Int32Array(n + 1);
-  const MA = new Int32Array(n + 1);
-  const RA = new Int32Array(n + 1);
-  const LA = new Int32Array(n + 1);
-  const OB = new Int32Array(m + 1);
-  const MB = new Int32Array(m + 1);
-  const RB = new Int32Array(m + 1);
-  const LB = new Int32Array(m + 1);
-  // chainAt[j]: the longest chain starting at the anchor at b[j]. A Fenwick tree over b's positions, reversed, holds
-  // the longest chain starting at an anchor at or after a position.
+  if (classify(b, m, ca, cb, cls, posB) * 4 < n + m) return null;
+  const SA = new Int32Array((n + 1) * W);
+  const SB = new Int32Array((m + 1) * W);
   const chainAt = new Int32Array(m + 1);
-  const fw = new Int32Array(m + 2);
-  for (let i = n - 1; i >= 0; i--) {
-    const id = a[i];
-    const cbi = cb[id];
-    let o = OA[i + 1];
-    let an = MA[i + 1];
-    let r = RA[i + 1];
-    let l = LA[i + 1];
-    if (cbi === 0) o++;
-    else if (cbi === 1 && ca[id] === 1) {
-      an++;
-      const j = posB[id];
-      let best = 0;
-      for (let t = m - 1 - j; t > 0; t -= t & -t) if (fw[t] > best) best = fw[t];
-      const len = best + 1;
-      chainAt[j] = len;
-      for (let t = m - j; t <= m; t += t & -t) if (fw[t] < len) fw[t] = len;
-      if (len > l) l = len;
-    } else r++;
-    OA[i] = o;
-    MA[i] = an;
-    RA[i] = r;
-    LA[i] = l;
+  suffixA(a, n, m, cls, posB, chainAt, SA);
+  suffixB(b, m, cls, chainAt, SB);
+  const upper = chainUpper(a, n, b, m, cls, posB, chainAt, SA[2]);
+  const tables = [];
+  for (let g = 0; g < GROUPS; g++) {
+    const p = groupReversed(a, n, cls, 2 + g, SA[3 + g]);
+    const q = groupReversed(b, m, cls, 2 + g, SB[3 + g]);
+    tables.push(distTable(p, q));
   }
-  for (let j = m - 1; j >= 0; j--) {
-    const id = b[j];
-    const cai = ca[id];
-    let o = OB[j + 1];
-    let an = MB[j + 1];
-    let r = RB[j + 1];
-    let l = LB[j + 1];
-    if (cai === 0) o++;
-    else if (cai === 1 && cb[id] === 1) {
-      an++;
-      if (chainAt[j] > l) l = chainAt[j];
-    } else r++;
-    OB[j] = o;
-    MB[j] = an;
-    RB[j] = r;
-    LB[j] = l;
-  }
-  // U: the chain itself, longest first, each gap between two of its lines diffed exactly.
-  let need = LA[0];
-  let pi = -1;
-  let pj = -1;
-  let upper = 0;
-  for (let i = 0; i < n && need > 0; i++) {
-    const id = a[i];
-    if (ca[id] !== 1 || cb[id] !== 1) continue;
-    const j = posB[id];
-    if (j <= pj || chainAt[j] !== need) continue;
-    upper += distance(a, pi + 1, i, b, pj + 1, j);
-    pi = i;
-    pj = j;
-    need--;
-  }
-  upper += distance(a, pi + 1, n, b, pj + 1, m);
-  // The other group's subsequences, reversed (so a suffix of a text is a prefix of its reversed subsequence).
-  const otA = new Int32Array(RA[0]);
-  for (let i = n - 1, q = 0; i >= 0; i--) {
-    const id = a[i];
-    const cbi = cb[id];
-    if (cbi !== 0 && !(cbi === 1 && ca[id] === 1)) otA[q++] = id;
-  }
-  const otB = new Int32Array(RB[0]);
-  for (let j = m - 1, q = 0; j >= 0; j--) {
-    const id = b[j];
-    const cai = ca[id];
-    if (cai !== 0 && !(cai === 1 && cb[id] === 1)) otB[q++] = id;
-  }
-  const tOther = distTable(otA, otB);
-  return { OA, MA, RA, LA, OB, MB, RB, LB, upper, tOther };
+  return { SA, SB, upper, t0: tables[0], t1: tables[1], t2: tables[2] };
 }
 
 /** The most entries a distTable keeps (the rows of d = 0 .. D hold (D + 1)(D + 2) / 2). */
 const TABLE_MAX = 1 << 23;
+
+/** One row d of distTable into rows[w..]: returns the next w, negated less one when the end is reached. */
+function distRow(v, rows, w, d, off, p, n, q, m) {
+  let done = false;
+  for (let k = -d; k <= d; k += 2) {
+    let x;
+    if (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) x = v[off + k + 1];
+    else x = v[off + k - 1] + 1;
+    let y = x - k;
+    while (x < n && y < m && p[x] === q[y]) {
+      x++;
+      y++;
+    }
+    v[off + k] = x;
+    rows[w++] = x;
+    if (x >= n && y >= m) done = true;
+  }
+  return done ? -w - 1 : w;
+}
 
 /**
  * Myers's furthest points of p into q, every row d = 0 .. D (D their edit distance), row d holding diagonals -d..d.
@@ -264,7 +313,8 @@ function distTable(p, q) {
   const m = q.length;
   const off = n + m + 2;
   const v = new Int32Array(2 * off + 2);
-  let rows = new Int32Array(1024);
+  v[off + 1] = 0; // row 0's diagonal 0 starts at x = 0 (read as diagonal 1 of a row -1)
+  let rows = new Int32Array(4096);
   let w = 0;
   for (let d = 0; ; d++) {
     if (w + d + 1 > rows.length) {
@@ -273,29 +323,16 @@ function distTable(p, q) {
       r2.set(rows);
       rows = r2;
     }
-    let done = false;
-    for (let k = -d; k <= d; k += 2) {
-      let x;
-      if (d === 0) x = 0;
-      else if (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) x = v[off + k + 1];
-      else x = v[off + k - 1] + 1;
-      let y = x - k;
-      while (x < n && y < m && p[x] === q[y]) {
-        x++;
-        y++;
-      }
-      v[off + k] = x;
-      rows[w++] = x;
-      if (x >= n && y >= m) done = true;
-    }
-    if (done) return { rows, D: d };
+    w = distRow(v, rows, w, d, off, p, n, q, m);
+    if (w < 0) return { rows, D: d };
   }
 }
 
-/** The edit distance of the first u lines of p and the first v of q, at least, by its distTable t. */
+/** The edit distance of the first u lines of p and the first v of q, at least, by its distTable t (or null). */
 function distAt(t, u, v) {
   const k = u - v;
   const dmin = k < 0 ? -k : k;
+  if (t === null) return dmin;
   const D = t.D;
   if (dmin > D) return dmin;
   const rows = t.rows;
@@ -311,21 +348,36 @@ function distAt(t, u, v) {
   return dmin + 2 * lo;
 }
 
+/** h(x, y) of bounds() for the point x on diagonal k. */
+function lowerAt(x, k, bd) {
+  const SA = bd.SA;
+  const SB = bd.SB;
+  const sa = x * W;
+  const sb = (x - k) * W;
+  const la = SA[sa + 2];
+  const lb = SB[sb + 2];
+  return SA[sa] + SB[sb] + SA[sa + 1] + SB[sb + 1] - 2 * (la < lb ? la : lb) + distAt(bd.t0, SA[sa + 3], SB[sb + 3]) + distAt(bd.t1, SA[sa + 4], SB[sb + 4]) + distAt(bd.t2, SA[sa + 5], SB[sb + 5]);
+}
+
+// ---------------------------------------------------------------- the search
+
 /**
  * Myers's greedy search of a (n lines) into b (m lines) exactly as the reference runs it, returning the kept runs as
  * a flat array [x, y, len, ...] in order.
  *
- * Pruning (when bounds are given): a cell (d, k) whose furthest point P has d + h(P) > U is dropped (as if dead).
+ * Pruning (when bounds are given): row d keeps only diagonals k with |k - (n - m)| <= U - d (the cone), and drops an
+ * outer cell (d, k) whose furthest point P has d + h(P) > U, as if dead.
  * Why the result is unchanged. Let T be the reference's cells and C ours; g(P) the edit distance from P to the end.
  * (i) Every C cell is dropped or at most its T cell (dropped below every value). By induction: our candidates are at
  * most the reference's, so after the snake (monotone in its start) so is our value, except where the reference's
  * neighbour sits on an edge (x = n, no deletion; y = m, no insertion) and ours sits below it, which would give us a
  * move the reference lacks. But an edge point's remaining edits are exactly its diagonal gap |k - (n - m)|, so a
- * neighbour on an edge with d + gap <= U is relevant (ii) and exact, and one with d + gap > U is dropped by every
- * h >= gap.
+ * neighbour on an edge inside the cone is relevant (ii) and exact, and one outside it is dropped.
  * (ii) Every relevant cell (d + g(T point) <= U) is exact: the neighbour T took (each one, on a tie) reaches its
  * point by one edit and a snake, so it is relevant at d - 1, exact by induction; with (i) our max equals the
- * reference's, and d + h <= d + g <= U keeps the cell. The same comparison picks the same neighbour when tracing.
+ * reference's, and d + h <= d + g <= U keeps the cell (inside the cone too, g being at least the diagonal gap). The
+ * same comparison picks the same neighbour when tracing back. Dropping fewer cells than the rule allows (only the
+ * outer ones are tried) keeps (i) and (ii).
  * The end cell (D, n - m) is relevant, and no C cell reaches the end sooner, by (i); the traced path runs through
  * relevant cells only. If the pruned search ends without reaching the end (it cannot, U being a script's length),
  * the full search runs instead.
@@ -336,29 +388,10 @@ function search(a, n, b, m, idCount) {
   if (x0 >= n && x0 >= m) return x0 > 0 ? [0, 0, x0] : [];
   const bd = n + m > 64 ? bounds(a, n, b, m, idCount) : null;
   if (bd !== null) {
-    const r = run_search(a, n, b, m, x0, bd);
+    const r = runSearch(a, n, b, m, x0, bd);
     if (r !== null) return r;
   }
-  return run_search(a, n, b, m, x0, null);
-}
-
-const ST = new Int32Array(4); // a row's outcome: [reached the end, first kept diagonal, last kept diagonal, end diagonal]
-
-/** h(x, y) of bounds() for the point x on diagonal k. */
-function lowerAt(x, k, bd) {
-  const y = x - k;
-  let h = bd.OA[x] + bd.OB[y];
-  const la = bd.LA[x];
-  const lb = bd.LB[y];
-  h += bd.MA[x] + bd.MB[y] - 2 * (la < lb ? la : lb);
-  const ra = bd.RA[x];
-  const rb = bd.RB[y];
-  let ho = ra < rb ? rb - ra : ra - rb;
-  if (bd.tOther !== null) {
-    const t = distAt(bd.tOther, ra, rb);
-    if (t > ho) ho = t;
-  }
-  return h + ho;
+  return runSearch(a, n, b, m, x0, null);
 }
 
 /**
@@ -408,7 +441,34 @@ function rowFull(h, w, j, k0, k1, a, n, b, m, st) {
   return 0;
 }
 
-function run_search(a, n, b, m, x0, bd) {
+/** Drops row d's outer cells (row at h[start..], first diagonal k0) whose points cannot reach the end within lim. */
+function trimRow(h, start, k0, lim, bd, st) {
+  let nlo = st[1];
+  let nhi = st[2];
+  while (nlo <= nhi) {
+    const at = start + ((nlo - k0) >> 1);
+    const x = h[at];
+    if (x >= 0) {
+      if (lowerAt(x, nlo, bd) <= lim) break;
+      h[at] = -1;
+    }
+    nlo += 2;
+  }
+  while (nhi > nlo) {
+    const at = start + ((nhi - k0) >> 1);
+    const x = h[at];
+    if (x >= 0) {
+      if (lowerAt(x, nhi, bd) <= lim) break;
+      h[at] = -1;
+    }
+    nhi -= 2;
+  }
+  st[1] = nlo;
+  st[2] = nhi;
+}
+
+/** The search's rows; returns the kept runs, or null when a pruned search found nothing (see search()). */
+function runSearch(a, n, b, m, x0, bd) {
   const maxEdit = n + m;
   let h = HIST;
   let rows = ROWS;
@@ -423,8 +483,6 @@ function run_search(a, n, b, m, x0, bd) {
   rows[2] = 1;
   let lo = 0; // the defined diagonals of the last row
   let hi = 0;
-  let endD = -1;
-  let endK = 0;
   const kEnd = n - m;
   for (let d = 1; d <= maxEdit; d++) {
     let k0 = lo - 1;
@@ -441,54 +499,40 @@ function run_search(a, n, b, m, x0, bd) {
     const count = ((k1 - k0) >> 1) + 1;
     const start = ps + rows[3 * d - 1] + 2;
     if (start + count + 1 > h.length) h = growHist(start + count + 1);
-    if (3 * d + 3 > rows.length) {
-      const r2 = new Int32Array(rows.length * 2);
-      r2.set(rows);
-      rows = ROWS = r2;
-    }
+    if (3 * d + 3 > rows.length) rows = growRows(rows);
     rows[3 * d] = start;
     rows[3 * d + 1] = k0;
     rows[3 * d + 2] = count;
     h[start - 1] = -1;
-    if (rowFull(h, start, ps + ((k0 - 1 - pk0) >> 1), k0, k1, a, n, b, m, ST) === 1) {
-      endD = d;
-      endK = ST[3];
-      break;
-    }
+    if (rowFull(h, start, ps + ((k0 - 1 - pk0) >> 1), k0, k1, a, n, b, m, ST) === 1) return traceBack(h, rows, d, ST[3], n, m);
     h[start + count] = -1;
-    let nlo = ST[1];
-    let nhi = ST[2];
-    if (hasBounds) {
-      // Drop the row's outer cells whose points cannot reach the end within U edits (see search()).
-      const lim = U - d;
-      while (nlo <= nhi) {
-        const at = start + ((nlo - k0) >> 1);
-        const x = h[at];
-        if (x >= 0) {
-          if (lowerAt(x, nlo, bd) <= lim) break;
-          h[at] = -1;
-        }
-        nlo += 2;
-      }
-      while (nhi > nlo) {
-        const at = start + ((nhi - k0) >> 1);
-        const x = h[at];
-        if (x >= 0) {
-          if (lowerAt(x, nhi, bd) <= lim) break;
-          h[at] = -1;
-        }
-        nhi -= 2;
-      }
-    }
-    if (nlo > nhi) return null; // nothing left: only a pruned search can get here
-    lo = nlo;
-    hi = nhi;
+    if (hasBounds) trimRow(h, start, k0, U - d, bd, ST);
+    lo = ST[1];
+    hi = ST[2];
+    if (lo > hi) return null; // nothing left: only a pruned search can get here
   }
-  if (endD < 0) return null;
-  // Trace back.
+  return null;
+}
+
+function growHist(need) {
+  let len = HIST.length;
+  while (len < need) len *= 2;
+  const h = new Int32Array(len);
+  h.set(HIST);
+  HIST = h;
+  return h;
+}
+
+function growRows(rows) {
+  const r2 = new Int32Array(rows.length * 2);
+  r2.set(rows);
+  ROWS = r2;
+  return r2;
+}
+
+/** The kept runs [x, y, len, ...] of the path ending at diagonal k of row d, traced back through the rows. */
+function traceBack(h, rows, d, k, n, m) {
   const rev = [];
-  let d = endD;
-  let k = endK;
   let xe = n;
   while (d > 0) {
     const ps = rows[3 * d - 3];
@@ -498,15 +542,13 @@ function run_search(a, n, b, m, x0, bd) {
     const ad = k + 1 >= pk0 && k + 1 <= pk1 ? h[ps + ((k + 1 - pk0) >> 1)] : -1;
     const canRemove = r >= 0 && r < n;
     const canAdd = ad >= 0 && ad - k - 1 < m;
-    let xs;
     if (canRemove && !(canAdd && ad > r + 1)) {
-      xs = r + 1;
+      const xs = r + 1;
       if (xe > xs) rev.push(xs, xs - k, xe - xs);
       xe = r;
       k--;
     } else {
-      xs = ad;
-      if (xe > xs) rev.push(xs, xs - k, xe - xs);
+      if (xe > ad) rev.push(ad, ad - k, xe - ad);
       xe = ad;
       k++;
     }
@@ -516,6 +558,31 @@ function run_search(a, n, b, m, x0, bd) {
   const segs = [];
   for (let i = rev.length - 3; i >= 0; i -= 3) segs.push(rev[i], rev[i + 1], rev[i + 2]);
   return segs;
+}
+
+// ---------------------------------------------------------------- the patch
+
+/** The change runs [o, p, dels, ins] between the kept runs (the prefix, segs shifted by it, the suffix). */
+function changes(segs, prefix, n, m, suffix) {
+  const ch = [];
+  let co = prefix;
+  let cp = prefix;
+  for (let i = 0; i < segs.length; i += 3) {
+    const o2 = segs[i] + prefix;
+    const p2 = segs[i + 1] + prefix;
+    if (o2 > co || p2 > cp) ch.push(co, cp, o2 - co, p2 - cp);
+    co = o2 + segs[i + 2];
+    cp = p2 + segs[i + 2];
+  }
+  if (n - suffix > co || m - suffix > cp) ch.push(co, cp, n - suffix - co, m - suffix - cp);
+  return ch;
+}
+
+/** The lines [from, to) of a text's parts, each with op before it, as the patch writes them. */
+function lines(op, parts, from, to, bareAt) {
+  let s = '';
+  for (let i = from; i < to; i++) s += i === bareAt ? op + parts[i] + '\n%\n' : op + parts[i] + '\n';
+  return s;
 }
 
 export function run(input) {
@@ -530,36 +597,15 @@ export function run(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
   const segs = search(a.subarray(prefix, n - suffix), n - prefix - suffix, b.subarray(prefix, m - suffix), m - prefix - suffix, idCount);
-
-  // Changes [o, p, dels, ins]: the gaps between kept runs (the prefix, the search's, the suffix).
-  const ch = [];
-  let co = prefix;
-  let cp = prefix;
-  let deleted = 0;
-  let inserted = 0;
-  for (let i = 0; i < segs.length; i += 3) {
-    const o2 = segs[i] + prefix;
-    const p2 = segs[i + 1] + prefix;
-    if (o2 > co || p2 > cp) {
-      ch.push(co, cp, o2 - co, p2 - cp);
-      deleted += o2 - co;
-      inserted += p2 - cp;
-    }
-    co = o2 + segs[i + 2];
-    cp = p2 + segs[i + 2];
-  }
-  if (n - suffix > co || m - suffix > cp) {
-    ch.push(co, cp, n - suffix - co, m - suffix - cp);
-    deleted += n - suffix - co;
-    inserted += m - suffix - cp;
-  }
-
-  const lineA = (i) => (i === n - 1 && bareA ? pa[i] + '\n%\n' : pa[i] + '\n');
-  const lineB = (i) => (i === m - 1 && bareB ? pb[i] + '\n%\n' : pb[i] + '\n');
+  const ch = changes(segs, prefix, n, m, suffix);
+  const bareAtA = bareA ? n - 1 : -1;
+  const bareAtB = bareB ? m - 1 : -1;
 
   // Hunks: change runs at most 2 * CONTEXT kept lines apart share one.
   let body = '';
   let hunks = 0;
+  let deleted = 0;
+  let inserted = 0;
   const nc = ch.length;
   let i = 0;
   while (i < nc) {
@@ -579,15 +625,31 @@ export function run(input) {
     for (let c = i; c <= j; c += 4) {
       const o = ch[c];
       const p = ch[c + 1];
-      for (; at < o; at++) body += '=' + lineA(at);
       const de = o + ch[c + 2];
-      for (let t = o; t < de; t++) body += '-' + lineA(t);
-      const ie = p + ch[c + 3];
-      for (let t = p; t < ie; t++) body += '+' + lineB(t);
+      body += lines('=', pa, at, o, bareAtA) + lines('-', pa, o, de, bareAtA) + lines('+', pb, p, p + ch[c + 3], bareAtB);
+      deleted += ch[c + 2];
+      inserted += ch[c + 3];
       at = de;
     }
-    for (; at < oldEnd; at++) body += '=' + lineA(at);
+    body += lines('=', pa, at, oldEnd, bareAtA);
     i = j + 4;
   }
   return `makefun-diff/1 old=${n} new=${m} hunks=${hunks} deleted=${deleted} inserted=${inserted}\n` + body;
+}
+
+// ---------------------------------------------------------------- warm-up
+
+// A small diff that runs every path above once (both texts bare-ended, repeated lines, moved and changed lines, the
+// bounds and the pruned search), so V8 has type feedback for all of them before it compiles them for the cases.
+{
+  const old = [];
+  for (let i = 0; i < 160; i++) old.push(i % 9 === 0 ? '' : i % 13 === 0 ? '}' : `w${i}`);
+  const neu = old.slice();
+  neu.splice(20, 3);
+  neu.splice(50, 0, 'x1', '', 'x2');
+  neu[90] = 'y';
+  neu.splice(120, 0, ...neu.splice(100, 6));
+  run({ old: old.join('\n'), new: neu.join('\n') });
+  run({ old: old.join('\n') + '\n', new: neu.join('\n') + '\n' });
+  run({ old: 'a\nb\n', new: 'a\nc' });
 }
