@@ -24,29 +24,79 @@ const ST = new Int32Array(4); // a row's outcome: [unused, first kept diagonal, 
 
 // ---------------------------------------------------------------- lines to ids
 
-/** The old text's lines (parts[0..count)) into ids; once[id] the line holding it when it is found once, else -2. */
-function idsOld(parts, count, ids, map, once) {
-  let next = 0;
+/** The most slots a lookup in a LineTable probes before the table gives up (and the Map takes over). */
+const PROBES = 48;
+
+/**
+ * A hash of a line's length and eight of its code units spread over it. Not every unit: a whole line's hash (what a
+ * Map computes for a fresh string) costs more than the few extra compares a sampled one brings, and a lookup always
+ * confirms an equal line with ===.
+ */
+function lineHash(s) {
+  const L = s.length;
+  let h = Math.imul(L + 1, 0x9e3779b1);
+  if (L !== 0) {
+    h = Math.imul(h ^ s.charCodeAt(L - 1), 0x85ebca6b);
+    h = Math.imul(h ^ s.charCodeAt(L >> 1), 0xc2b2ae35);
+    h = Math.imul(h ^ s.charCodeAt(L >> 2), 0x27d4eb2f);
+    h = Math.imul(h ^ s.charCodeAt((L * 3) >> 2), 0x165667b1);
+    h = Math.imul(h ^ s.charCodeAt(L >> 3), 0x9e3779b1);
+    h = Math.imul(h ^ s.charCodeAt((L * 5) >> 3), 0x85ebca6b);
+    h = Math.imul(h ^ s.charCodeAt((L * 7) >> 3), 0xc2b2ae35);
+    h = Math.imul(h ^ s.charCodeAt((L * 3) >> 3), 0x27d4eb2f);
+  }
+  return h ^ (h >>> 15);
+}
+
+/** An open-addressing table of lines to ids (slot: id + 1, 0 empty), keys[id] the line. */
+function lineTable(lines) {
+  let cap = 1024;
+  while (cap < 2 * lines) cap *= 2;
+  return { tab: new Int32Array(cap), mask: cap - 1, keys: [], next: 0 };
+}
+
+/** The id of line s in table t, a new one (t.next before the call) when s is not in it, or -1 past PROBES slots. */
+function idOf(t, s) {
+  const tab = t.tab;
+  const keys = t.keys;
+  const mask = t.mask;
+  let slot = lineHash(s) & mask;
+  for (let p = 0; p < PROBES; p++) {
+    const e = tab[slot];
+    if (e === 0) {
+      const id = t.next++;
+      tab[slot] = id + 1;
+      keys.push(s);
+      return id;
+    }
+    if (keys[e - 1] === s) return e - 1;
+    slot = (slot + 1) & mask;
+  }
+  return -1;
+}
+
+/**
+ * The old text's lines (parts[0..count)) into ids; once[id] the line holding it when it is found once, else -2.
+ * Returns false when the table gave up.
+ */
+function idsOld(parts, count, ids, t, once) {
   for (let i = 0; i < count; i++) {
-    const s = parts[i];
-    let id = map.get(s);
-    if (id === undefined) {
-      id = next++;
-      map.set(s, id);
-      once[id] = i;
-    } else once[id] = -2;
+    const fresh = t.next;
+    const id = idOf(t, parts[i]);
+    if (id < 0) return false;
+    once[id] = id === fresh ? i : -2;
     ids[i] = id;
   }
-  return next;
+  return true;
 }
 
 /**
  * The new text's lines (pb[0..count)) into ids. Most equal the old line the texts line up at, so each is first
  * compared with that line (and the one after), and only when neither is equal looked up; a line found once in the old
- * text lines the texts up again just after it. An id is only ever taken from an equal line or from the Map, so
- * wherever the texts line up, the ids are the same.
+ * text lines the texts up again just after it. An id is only ever taken from an equal line or from the table, so
+ * wherever the texts line up, the ids are the same. Returns false when the table gave up.
  */
-function idsNew(pa, fa, a, pb, count, b, map, once, next) {
+function idsNew(pa, fa, a, pb, count, b, t, once) {
   let i = 0;
   for (let j = 0; j < count; j++) {
     const s = pb[j];
@@ -59,13 +109,39 @@ function idsNew(pa, fa, a, pb, count, b, map, once, next) {
       i += 2;
       continue;
     }
-    let id = map.get(s);
-    if (id === undefined) {
-      id = next++;
-      map.set(s, id);
-      once[id] = -1;
-    } else if (once[id] >= 0) i = once[id] + 1;
+    const fresh = t.next;
+    const id = idOf(t, s);
+    if (id < 0) return false;
+    if (id === fresh) once[id] = -1;
+    else if (once[id] >= 0) i = once[id] + 1;
     b[j] = id;
+  }
+  return true;
+}
+
+/** Every line of both texts into ids by a Map (when the sampled hash meets too many lines alike). */
+function idsByMap(pa, fa, a, pb, fb, b) {
+  const map = new Map();
+  let next = 0;
+  for (let i = 0; i < fa; i++) {
+    const s = pa[i];
+    let id = map.get(s);
+    if (id === undefined) map.set(s, (id = next++));
+    a[i] = id;
+  }
+  if (a.length > fa) {
+    map.set('\n' + pa[fa], next);
+    a[fa] = next++;
+  }
+  for (let j = 0; j < fb; j++) {
+    const s = pb[j];
+    let id = map.get(s);
+    if (id === undefined) map.set(s, (id = next++));
+    b[j] = id;
+  }
+  if (b.length > fb) {
+    const id = map.get('\n' + pb[fb]);
+    b[fb] = id === undefined ? next++ : id;
   }
   return next;
 }
@@ -84,20 +160,22 @@ function tokenize(oldText, newText) {
   const bareB = pb[fb] !== '';
   const a = new Int32Array(bareA ? fa + 1 : fa);
   const b = new Int32Array(bareB ? fb + 1 : fb);
-  const map = new Map();
+  const t = lineTable(fa + fb + 2);
   const once = new Int32Array(fa + fb + 3);
-  let next = idsOld(pa, fa, a, map, once);
-  if (bareA) {
-    map.set('\n' + pa[fa], next);
-    once[next] = -1;
-    a[fa] = next++;
+  let ok = idsOld(pa, fa, a, t, once);
+  if (ok && bareA) {
+    const id = idOf(t, '\n' + pa[fa]);
+    once[id < 0 ? 0 : id] = -1;
+    a[fa] = id;
+    ok = id >= 0;
   }
-  next = idsNew(pa, fa, a, pb, fb, b, map, once, next);
-  if (bareB) {
-    const id = map.get('\n' + pb[fb]);
-    b[fb] = id === undefined ? next++ : id;
+  ok = ok && idsNew(pa, fa, a, pb, fb, b, t, once);
+  if (ok && bareB) {
+    b[fb] = idOf(t, '\n' + pb[fb]);
+    ok = b[fb] >= 0;
   }
-  return [a, b, pa, pb, bareA, bareB, next];
+  if (!ok) return [a, b, pa, pb, bareA, bareB, idsByMap(pa, fa, a, pb, fb, b)];
+  return [a, b, pa, pb, bareA, bareB, t.next];
 }
 
 // ---------------------------------------------------------------- the bounds
