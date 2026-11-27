@@ -1,0 +1,94 @@
+// Fuzz solve.js against the vendored reference makefun-diff 1.0.0 (vendor/makefun-diff/index.js).
+// node tools/fuzz.mjs [small-iterations] [generator-cases] [seed]
+import { diffPatch } from '../vendor/makefun-diff/index.js';
+import { run } from '../solve.js';
+import { generate } from './diff-pairs.mjs';
+import { streamFor } from './rng.ts';
+
+const SMALL = Number(process.argv[2] ?? 20000);
+const BIG = Number(process.argv[3] ?? 4);
+let s = Number(process.argv[4] ?? Date.now()) >>> 0 || 1;
+console.log('seed', s);
+const rnd = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+const ri = (lo, hi) => lo + Math.floor(rnd() * (hi - lo + 1));
+
+function check(input, label) {
+  const want = diffPatch(input);
+  const got = run(input);
+  if (got !== want) {
+    console.error('MISMATCH', label, JSON.stringify(input).slice(0, 2000));
+    let i = 0; while (got[i] === want[i]) i++;
+    console.error('at', i, JSON.stringify(want.slice(Math.max(0, i - 80), i + 80)), JSON.stringify(got.slice(Math.max(0, i - 80), i + 80)));
+    process.exit(1);
+  }
+}
+
+const ALPH = ['a', 'b', 'c', '', 'a\r', 'd', 'e', 'f', 'g', 'h', '}', 'é', '\u{1F600}', '\ud800'];
+function text(len, alph) {
+  const lines = [];
+  for (let i = 0; i < len; i++) lines.push(ALPH[ri(0, alph - 1)]);
+  let t = lines.join('\n');
+  const end = ri(0, 2);
+  if (end === 0) t += '\n'; else if (end === 1 && t !== '') t += '\n\n';
+  return t;
+}
+function mutate(t, alph) {
+  const lines = t.split('\n');
+  const edits = ri(0, 6);
+  for (let e = 0; e < edits; e++) {
+    const at = ri(0, lines.length);
+    const op = ri(0, 2);
+    if (op === 0) lines.splice(at, ri(1, 3));
+    else if (op === 1) lines.splice(at, 0, ...Array.from({ length: ri(1, 3) }, () => ALPH[ri(0, alph - 1)]));
+    else if (at < lines.length) lines[at] = ALPH[ri(0, alph - 1)];
+  }
+  return lines.join('\n');
+}
+
+const fixed = [['', ''], ['', 'a'], ['a', ''], ['a', 'a'], ['a', 'a\n'], ['a\n', 'a'], ['\n', ''], ['\n', '\n\n'], ['a\r\nb', 'a\nb'], ['x\ny', 'y\nx']];
+for (const [o, n] of fixed) check({ old: o, new: n }, 'fixed');
+
+for (let it = 0; it < SMALL; it++) {
+  const alph = ri(1, ALPH.length);
+  const len = ri(0, it % 10 === 0 ? 200 : 25);
+  const o = text(len, alph);
+  const n = rnd() < 0.5 ? mutate(o, alph) : text(ri(0, 25), alph);
+  check({ old: o, new: n }, `small ${it}`);
+  if (rnd() < 0.1) check({ old: n, new: o }, `small-rev ${it}`);
+}
+console.log('small ok', SMALL);
+
+// Medium cases: mostly unique lines (so the pruned search runs), repeated lines, moved blocks, both edges.
+const MED = Number(process.argv[5] ?? 2000);
+const REP = ['', '}', '  }', 'end', '#'];
+for (let it = 0; it < MED; it++) {
+  const len = ri(20, it % 50 === 0 ? 3000 : 400);
+  const rep = rnd() * 0.6;
+  const old = [];
+  for (let i = 0; i < len; i++) old.push(rnd() < rep ? REP[ri(0, REP.length - 1)] : `l${ri(0, len * 4)}`);
+  const neu = old.slice();
+  const edits = ri(0, Math.max(1, len >> ri(2, 5)));
+  for (let e = 0; e < edits; e++) {
+    const at = ri(0, neu.length);
+    const op = ri(0, 5);
+    if (op === 0) neu.splice(at, ri(1, 4));
+    else if (op === 1) neu.splice(at, 0, ...Array.from({ length: ri(1, 3) }, () => (rnd() < rep ? REP[ri(0, 4)] : `n${ri(0, 1e6)}`)));
+    else if (op === 2 && at < neu.length) neu[at] = `r${ri(0, 1e6)}`;
+    else if (op === 3) { const blk = neu.splice(at, ri(2, 20)); neu.splice(ri(0, neu.length), 0, ...blk); }
+    else if (op === 4 && at + 1 < neu.length) { const t = neu[at]; neu[at] = neu[at + 1]; neu[at + 1] = t; }
+    else neu.splice(at, 0, neu[at] ?? 'x');
+  }
+  const fin = (ls) => { const e = ri(0, 2); return e === 0 ? ls.join('\n') : ls.join('\n') + '\n'; };
+  const crlf = rnd() < 0.2;
+  const cr = (ls) => (crlf ? ls.map((l) => (rnd() < 0.01 ? l : l + '\r')) : ls);
+  const input = rnd() < 0.5 ? { old: fin(cr(old)), new: fin(cr(neu)) } : { old: fin(cr(neu)), new: fin(cr(old)) };
+  check(input, `medium ${it}`);
+}
+console.log('medium ok', MED);
+
+for (let i = 0; i < BIG; i++) {
+  const seed = (s.toString(16) + i.toString(16)).padStart(64, '0').slice(-64);
+  const input = generate(streamFor(seed, 'case', i), i);
+  check(input, `gen ${i}`);
+}
+console.log('generator ok', BIG);
