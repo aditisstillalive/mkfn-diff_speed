@@ -1,12 +1,23 @@
 // Fuzz solve.js against the vendored reference makefun-diff 1.0.0 (vendor/makefun-diff/index.js).
-// node tools/fuzz.mjs [small-iterations] [generator-cases] [seed]
+// node tools/fuzz.mjs [small] [generator-cases] [seed] [medium]
+// Generator cases are drawn by the competition's own generator, read from its kit (MAKEFUN_KIT, by default
+// ~/.makefun/kits/diff-speed-01-run-20261126-kit); without the kit they are skipped.
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { diffPatch } from '../vendor/makefun-diff/index.js';
 import { run } from '../solve.js';
-import { generate } from './diff-pairs.mjs';
-import { streamFor } from './rng.ts';
+
+const KIT = process.env.MAKEFUN_KIT ?? join(homedir(), '.makefun/kits/diff-speed-01-run-20261126-kit');
+const GEN = join(KIT, 'program/generator');
+const hasKit = existsSync(join(GEN, 'subject/diff-pairs.mjs'));
+const { generate } = hasKit ? await import(pathToFileURL(join(GEN, 'subject/diff-pairs.mjs')).href) : {};
+const { streamFor } = hasKit ? await import(pathToFileURL(join(GEN, 'rng.ts')).href) : {};
 
 const SMALL = Number(process.argv[2] ?? 20000);
-const BIG = Number(process.argv[3] ?? 4);
+const BIG = hasKit ? Number(process.argv[3] ?? 4) : 0;
+if (!hasKit) console.log('no kit at', KIT, '- generator cases skipped');
 let s = Number(process.argv[4] ?? Date.now()) >>> 0 || 1;
 console.log('seed', s);
 const rnd = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
