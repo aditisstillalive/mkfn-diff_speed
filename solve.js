@@ -45,7 +45,7 @@ function lineHash(s) {
     h = Math.imul(h ^ s.charCodeAt((L * 7) >> 3), 0xc2b2ae35);
     h = Math.imul(h ^ s.charCodeAt((L * 3) >> 3), 0x27d4eb2f);
   }
-  return h ^ (h >>> 15);
+  return (h ^ (h >>> 15)) & 0x3fffffff; // a small integer, as V8 keeps it unboxed
 }
 
 /** An open-addressing table of lines to ids (slot: id + 1, 0 empty), keys[id] the line. */
@@ -473,7 +473,7 @@ function lowerAt(x, k, bd) {
 function search(a, n, b, m, idCount) {
   let x0 = 0;
   while (x0 < n && x0 < m && a[x0] === b[x0]) x0++;
-  if (x0 >= n && x0 >= m) return x0 > 0 ? [0, 0, x0] : [];
+  if (x0 >= n && x0 >= m) return x0 > 0 ? Int32Array.of(0, 0, x0) : new Int32Array(0);
   const bd = n + m > 64 ? bounds(a, n, b, m, idCount) : null;
   if (bd !== null) {
     const r = runSearch(a, n, b, m, x0, bd);
@@ -620,7 +620,9 @@ function growRows(rows) {
 
 /** The kept runs [x, y, len, ...] of the path ending at diagonal k of row d, traced back through the rows. */
 function traceBack(h, rows, d, k, n, m) {
-  const rev = [];
+  // At most one run per row and one more; written from the back, so the runs come out in order.
+  const segs = new Int32Array(3 * d + 3);
+  let at = segs.length;
   let xe = n;
   while (d > 0) {
     const ps = rows[3 * d - 3];
@@ -632,20 +634,30 @@ function traceBack(h, rows, d, k, n, m) {
     const canAdd = ad >= 0 && ad - k - 1 < m;
     if (canRemove && !(canAdd && ad > r + 1)) {
       const xs = r + 1;
-      if (xe > xs) rev.push(xs, xs - k, xe - xs);
+      if (xe > xs) {
+        segs[--at] = xe - xs;
+        segs[--at] = xs - k;
+        segs[--at] = xs;
+      }
       xe = r;
       k--;
     } else {
-      if (xe > ad) rev.push(ad, ad - k, xe - ad);
+      if (xe > ad) {
+        segs[--at] = xe - ad;
+        segs[--at] = ad - k;
+        segs[--at] = ad;
+      }
       xe = ad;
       k++;
     }
     d--;
   }
-  if (xe > 0) rev.push(0, 0, xe);
-  const segs = [];
-  for (let i = rev.length - 3; i >= 0; i -= 3) segs.push(rev[i], rev[i + 1], rev[i + 2]);
-  return segs;
+  if (xe > 0) {
+    segs[--at] = xe;
+    segs[--at] = 0;
+    segs[--at] = 0;
+  }
+  return segs.subarray(at);
 }
 
 // ---------------------------------------------------------------- the patch
