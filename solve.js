@@ -229,58 +229,17 @@ function search(a, n, b, m, idCount) {
 
 const ST = new Int32Array(4); // a row's outcome: [reached the end, first kept diagonal, last kept diagonal, end diagonal]
 
-/** One row of the pruned search over diagonals k0..k1 (step 2), written to v and to h from w on. Returns the next w. */
-function rowPruned(v, h, w, d, k0, k1, offset, a, n, b, m, U, SA, RA, LA, SB, RB, LB, st) {
-  let nlo = 1;
-  let nhi = -1;
-  st[0] = 0;
-  for (let k = k0; k <= k1; k += 2) {
-    const r = v[offset + k - 1];
-    const ad = v[offset + k + 1];
-    const canRemove = r >= 0 && r < n;
-    const canAdd = ad >= 0 && ad - k - 1 < m;
-    let x;
-    if (canRemove) {
-      x = r + 1;
-      if (canAdd && ad > x) x = ad;
-    } else if (canAdd) {
-      x = ad;
-    } else {
-      v[offset + k] = -1;
-      h[w++] = -1;
-      continue;
-    }
-    let y = x - k;
-    while (x < n && y < m && a[x] === b[y]) {
-      x++;
-      y++;
-    }
-    if (x >= n && y >= m) {
-      v[offset + k] = x;
-      h[w++] = x;
-      st[0] = 1;
-      st[3] = k;
-      return w;
-    }
-    const la = LA[x];
-    const lb = LB[y];
-    const ra = RA[x] - RB[y];
-    if (d + SA[x] + SB[y] - 2 * (la < lb ? la : lb) + (ra < 0 ? -ra : ra) > U) {
-      v[offset + k] = -1;
-      h[w++] = -1;
-      continue;
-    }
-    v[offset + k] = x;
-    h[w++] = x;
-    if (nlo > nhi) nlo = k;
-    nhi = k;
-  }
-  st[1] = nlo;
-  st[2] = nhi;
-  return w;
+/** h(x, y) of bounds() for the point x on diagonal k. */
+function lowerAt(x, k, SA, RA, LA, SB, RB, LB) {
+  const y = x - k;
+  const la = LA[x];
+  const lb = LB[y];
+  const ra = RA[x] - RB[y];
+  return SA[x] + SB[y] - 2 * (la < lb ? la : lb) + (ra < 0 ? -ra : ra);
 }
 
-/** One row of the full search, as rowPruned with nothing dropped. */
+/** One row of the search over diagonals k0..k1 (step 2), written to v and to h from w on. Returns the next w; st gets
+ * [reached the end, first defined diagonal, last defined diagonal, end diagonal]. */
 function rowFull(v, h, w, k0, k1, offset, a, n, b, m, st) {
   let nlo = 1;
   let nhi = -1;
@@ -293,7 +252,10 @@ function rowFull(v, h, w, k0, k1, offset, a, n, b, m, st) {
     let x;
     if (canRemove) {
       x = r + 1;
-      if (canAdd && ad > x) x = ad;
+      if (canAdd) {
+        const t = ad - x; // x = max(x, ad), without a branch
+        x += t & ~(t >> 31);
+      }
     } else if (canAdd) {
       x = ad;
     } else {
@@ -350,26 +312,56 @@ function run_search(a, n, b, m, x0, bd) {
   let w = 1;
   let endD = -1;
   let endK = 0;
+  const kEnd = n - m;
   for (let d = 1; d <= maxEdit; d++) {
-    const k0 = lo - 1;
-    const k1 = hi + 1;
+    let k0 = lo - 1;
+    let k1 = hi + 1;
+    if (hasBounds) {
+      // The cone: a cell more than U - d diagonals from the end's can never get there in time.
+      const span = U - d;
+      if (k0 < kEnd - span) k0 = kEnd - span + ((kEnd - span - k0) & 1);
+      if (k1 > kEnd + span) k1 = kEnd + span - ((k1 - kEnd - span) & 1);
+      if (k0 > k1) return null;
+    }
     if (w + ((k1 - k0) >> 1) + 1 > h.length) h = growHist(w + ((k1 - k0) >> 1) + 1);
     if (2 * d + 2 > rows.length) {
       const r2 = new Int32Array(rows.length * 2);
       r2.set(rows);
       rows = ROWS = r2;
     }
+    const start = w;
     rows[2 * d] = w;
     rows[2 * d + 1] = k0;
-    w = hasBounds ? rowPruned(v, h, w, d, k0, k1, offset, a, n, b, m, U, SA, RA, LA, SB, RB, LB, ST) : rowFull(v, h, w, k0, k1, offset, a, n, b, m, ST);
-    const found = ST[0] === 1;
-    const nlo = ST[1];
-    const nhi = ST[2];
-    if (found) {
+    w = rowFull(v, h, w, k0, k1, offset, a, n, b, m, ST);
+    if (ST[0] === 1) {
       endD = d;
       endK = ST[3];
+      break;
     }
-    if (found) break;
+    let nlo = ST[1];
+    let nhi = ST[2];
+    if (hasBounds) {
+      // Drop the row's outer cells whose points cannot reach the end within U edits (see search()).
+      const lim = U - d;
+      while (nlo <= nhi) {
+        const x = v[offset + nlo];
+        if (x >= 0) {
+          if (lowerAt(x, nlo, SA, RA, LA, SB, RB, LB) <= lim) break;
+          v[offset + nlo] = -1;
+          h[start + ((nlo - k0) >> 1)] = -1;
+        }
+        nlo += 2;
+      }
+      while (nhi > nlo) {
+        const x = v[offset + nhi];
+        if (x >= 0) {
+          if (lowerAt(x, nhi, SA, RA, LA, SB, RB, LB) <= lim) break;
+          v[offset + nhi] = -1;
+          h[start + ((nhi - k0) >> 1)] = -1;
+        }
+        nhi -= 2;
+      }
+    }
     if (nlo > nhi) return null; // nothing left: only a pruned search can get here
     lo = nlo;
     hi = nhi;
