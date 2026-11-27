@@ -8,9 +8,11 @@ import { isAscii } from 'node:buffer';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
-// V8's incremental marking off, set before solve.js is imported so all of its work runs under it (the rules: the house
-// baseline runs with --no-incremental-marking, and an entry may tune V8's flags too).
+// V8's flags, set before solve.js is imported so all of its work runs under them (the rules: the house baseline runs
+// with --no-incremental-marking, and an entry may tune V8's flags too). Turbofan off: on node 26 its compiles cost
+// more CPU (every compiler thread counts) than its faster code saves over Maglev's on these few seconds of work.
 setFlagsFromString('--no-incremental-marking');
+setFlagsFromString('--no-turbofan');
 
 /** solve.js, imported by its URL (a .js module carries no types) and typed by its contract. */
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };

@@ -579,10 +579,8 @@ function changes(segs, prefix, n, m, suffix) {
 }
 
 /** The lines [from, to) of a text's parts, each with op before it, as the patch writes them. */
-function lines(op, parts, from, to, bareAt) {
-  let s = '';
-  for (let i = from; i < to; i++) s += i === bareAt ? op + parts[i] + '\n%\n' : op + parts[i] + '\n';
-  return s;
+function lines(out, op, parts, from, to, bareAt) {
+  for (let i = from; i < to; i++) out.push(i === bareAt ? op + parts[i] + '\n%\n' : op + parts[i] + '\n');
 }
 
 export function run(input) {
@@ -597,12 +595,13 @@ export function run(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
   const segs = search(a.subarray(prefix, n - suffix), n - prefix - suffix, b.subarray(prefix, m - suffix), m - prefix - suffix, idCount);
-  const ch = changes(segs, prefix, n, m, suffix);
-  const bareAtA = bareA ? n - 1 : -1;
-  const bareAtB = bareB ? m - 1 : -1;
+  return patch(changes(segs, prefix, n, m, suffix), pa, pb, n, m, bareA ? n - 1 : -1, bareB ? m - 1 : -1);
+}
 
+/** The patch of the change runs ch (old text's parts pa, n lines; new's pb, m lines; bareAt a bare last line or -1). */
+function patch(ch, pa, pb, n, m, bareAtA, bareAtB) {
   // Hunks: change runs at most 2 * CONTEXT kept lines apart share one.
-  let body = '';
+  const out = [''];
   let hunks = 0;
   let deleted = 0;
   let inserted = 0;
@@ -614,27 +613,30 @@ export function run(input) {
     hunks++;
     const fo = ch[i];
     const fp = ch[i + 1];
-    const oldStart = Math.max(0, fo - CONTEXT);
+    const oldStart = fo > CONTEXT ? fo - CONTEXT : 0;
     const newStart = fp - (fo - oldStart);
     const lastEndO = ch[j] + ch[j + 2];
-    const after = Math.min(CONTEXT, n - lastEndO);
+    const after = n - lastEndO < CONTEXT ? n - lastEndO : CONTEXT;
     const oldEnd = lastEndO + after;
     const newEnd = ch[j + 1] + ch[j + 3] + after;
-    body += `@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`;
+    out.push('@ ' + (oldStart + 1) + ' ' + (oldEnd - oldStart) + ' ' + (newStart + 1) + ' ' + (newEnd - newStart) + '\n');
     let at = oldStart;
     for (let c = i; c <= j; c += 4) {
       const o = ch[c];
       const p = ch[c + 1];
       const de = o + ch[c + 2];
-      body += lines('=', pa, at, o, bareAtA) + lines('-', pa, o, de, bareAtA) + lines('+', pb, p, p + ch[c + 3], bareAtB);
+      lines(out, '=', pa, at, o, bareAtA);
+      lines(out, '-', pa, o, de, bareAtA);
+      lines(out, '+', pb, p, p + ch[c + 3], bareAtB);
       deleted += ch[c + 2];
       inserted += ch[c + 3];
       at = de;
     }
-    body += lines('=', pa, at, oldEnd, bareAtA);
+    lines(out, '=', pa, at, oldEnd, bareAtA);
     i = j + 4;
   }
-  return `makefun-diff/1 old=${n} new=${m} hunks=${hunks} deleted=${deleted} inserted=${inserted}\n` + body;
+  out[0] = 'makefun-diff/1 old=' + n + ' new=' + m + ' hunks=' + hunks + ' deleted=' + deleted + ' inserted=' + inserted + '\n';
+  return out.join('');
 }
 
 // ---------------------------------------------------------------- warm-up
