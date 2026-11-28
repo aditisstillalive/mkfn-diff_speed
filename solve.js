@@ -15,11 +15,19 @@
 // The code is cut into small functions, one loop each, so V8 compiles each hot loop on its own (the compiler's time
 // is CPU time too), and a small warm-up diff at the end of this module gives every branch its type feedback first.
 
+import { createRequire } from 'node:module';
+
 const CONTEXT = 3;
 
-let HIST = new Int32Array(1 << 20); // every row's furthest x, rows back to back, each padded with a -1 either side
+const HIST_INIT = 1 << 20;
+const HIST_KEEP = 1 << 23; // a HIST grown past this (32 MB) is released after its case
+const HIST_SOFT = 1 << 25; // an unpruned search past this (128 MB) gets the bounds anyway (see search())
+const HIST_HARD = 1 << 26; // no search's rows outgrow this (256 MB): past it the case goes to the reference
+const ROWS_INIT = 3 << 13;
+const ROWS_KEEP = 3 << 17;
+let HIST = new Int32Array(HIST_INIT); // every row's furthest x, rows back to back, each padded with a -1 either side
 let V = new Int32Array(1 << 16); // scratch furthest points for distance()
-let ROWS = new Int32Array(3 << 13); // per d: [start of the row in HIST, its first diagonal, its entries]
+let ROWS = new Int32Array(ROWS_INIT); // per d: [start of the row in HIST, its first diagonal, its entries]
 const ST = new Int32Array(4); // a row's outcome: [unused, first kept diagonal, last kept diagonal, end diagonal]
 
 // ---------------------------------------------------------------- lines to ids
@@ -284,6 +292,9 @@ function groupReversed(s, n, cls, c, len) {
   return out;
 }
 
+/** The most edits distance() searches before it settles for the trivial script. */
+const DIST_MAX = 2000;
+
 /** The edit distance of a[a0..a1) and b[b0..b1) (Myers, distance only), or a1 - a0 + b1 - b0 for a large gap. */
 function distance(a, a0, a1, b, b0, b1) {
   while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
@@ -297,13 +308,16 @@ function distance(a, a0, a1, b, b0, b1) {
   const n = a1 - a0;
   const m = b1 - b0;
   if (n === 0 || m === 0) return n + m;
-  // A large gap is costly to diff exactly; deleting and inserting it all is still a script.
-  if (n * m > 4000000) return n + m;
-  const off = n + m + 1;
+  // A large gap is costly to diff exactly; deleting and inserting it all is still a script. The search's cost grows
+  // as d squared (whatever n * m is, e.g. 1 line against 200000), so it stops at DIST_MAX edits, and a gap whose
+  // distance must exceed DIST_MAX (at least |n - m|) is not searched at all.
+  if (n * m > 4000000 || n - m > DIST_MAX || m - n > DIST_MAX) return n + m;
+  const dMax = n + m < DIST_MAX ? n + m : DIST_MAX;
+  const off = dMax + 1;
   let v = V;
   if (v.length < 2 * off + 2) v = V = new Int32Array(2 * off + 2);
   v[off + 1] = 0;
-  for (let d = 0; d <= n + m; d++) {
+  for (let d = 0; d <= dMax; d++) {
     for (let k = -d; k <= d; k += 2) {
       let x;
       if (k === -d || (k !== d && v[off + k - 1] < v[off + k + 1])) x = v[off + k + 1];
@@ -322,7 +336,7 @@ function distance(a, a0, a1, b, b0, b1) {
 
 /**
  * The lower bound h and the upper bound U for search() on a (n lines) and b (m lines), both with ids < idCount.
- * Returns null when the texts share too few unique lines for the bounds to pay.
+ * Returns null when the texts share too few unique lines for the bounds to pay (unless always).
  *
  * h(x, y) bounds the edit distance g of a[x..n) and b[y..m) from below. g = |A'| + |B'| - 2 LCS(A', B'). The ids
  * fall in classes: found in one text only (never matched), anchors (once in each text), and the rest in GROUPS
@@ -338,12 +352,12 @@ function distance(a, a0, a1, b, b0, b1) {
  *
  * U is the length of a real script (chainUpper).
  */
-function bounds(a, n, b, m, idCount) {
+function bounds(a, n, b, m, idCount, always) {
   const ca = counts(a, n, idCount);
   const cb = counts(b, m, idCount);
   const cls = new Uint8Array(idCount);
   const posB = new Int32Array(idCount);
-  if (classify(b, m, ca, cb, cls, posB) * 4 < n + m) return null;
+  if (classify(b, m, ca, cb, cls, posB) * 4 < n + m && !always) return null;
   const SA = new Int32Array((n + 1) * W);
   const SB = new Int32Array((m + 1) * W);
   const chainAt = new Int32Array(m + 1);
@@ -474,12 +488,23 @@ function search(a, n, b, m, idCount) {
   let x0 = 0;
   while (x0 < n && x0 < m && a[x0] === b[x0]) x0++;
   if (x0 >= n && x0 >= m) return x0 > 0 ? Int32Array.of(0, 0, x0) : new Int32Array(0);
-  const bd = n + m > 64 ? bounds(a, n, b, m, idCount) : null;
-  if (bd !== null) {
-    const r = runSearch(a, n, b, m, x0, bd);
-    if (r !== null) return r;
+  let bd = n + m > 64 ? bounds(a, n, b, m, idCount, false) : null;
+  let r = bd !== null ? runSearch(a, n, b, m, x0, bd, HIST_HARD) : null;
+  if (r === null && bd === null) {
+    // Without bounds the rows are kept whole, up to D^2 / 2 entries. A search that outgrows HIST_SOFT gets the bounds
+    // after all, as pruning is then what keeps the rows' memory in check.
+    r = runSearch(a, n, b, m, x0, null, HIST_SOFT);
+    if (r === undefined) {
+      bd = bounds(a, n, b, m, idCount, true);
+      r = runSearch(a, n, b, m, x0, bd, HIST_HARD);
+    }
   }
-  return runSearch(a, n, b, m, x0, null);
+  if (r === null) r = runSearch(a, n, b, m, x0, null, HIST_HARD);
+  // A large diff's rows are not kept for the next case (the runs returned are a copy). r is undefined when the rows
+  // outgrew HIST_HARD: run() then hands the case to the reference.
+  if (HIST.length > HIST_KEEP) HIST = new Int32Array(HIST_INIT);
+  if (ROWS.length > ROWS_KEEP) ROWS = new Int32Array(ROWS_INIT);
+  return r;
 }
 
 /**
@@ -555,8 +580,11 @@ function trimRow(h, start, k0, lim, bd, st) {
   st[2] = nhi;
 }
 
-/** The search's rows; returns the kept runs, or null when a pruned search found nothing (see search()). */
-function runSearch(a, n, b, m, x0, bd) {
+/**
+ * The search's rows; returns the kept runs, null when a pruned search found nothing (see search()), or undefined when
+ * the rows would outgrow limit entries of HIST (0: no limit).
+ */
+function runSearch(a, n, b, m, x0, bd, limit) {
   const maxEdit = n + m;
   let h = HIST;
   let rows = ROWS;
@@ -586,7 +614,10 @@ function runSearch(a, n, b, m, x0, bd) {
     const pk0 = rows[3 * d - 2];
     const count = ((k1 - k0) >> 1) + 1;
     const start = ps + rows[3 * d - 1] + 2;
-    if (start + count + 1 > h.length) h = growHist(start + count + 1);
+    if (start + count + 1 > h.length) {
+      if (limit > 0 && start + count + 1 > limit) return undefined;
+      h = growHist(start + count + 1, limit);
+    }
     if (3 * d + 3 > rows.length) rows = growRows(rows);
     rows[3 * d] = start;
     rows[3 * d + 1] = k0;
@@ -602,9 +633,13 @@ function runSearch(a, n, b, m, x0, bd) {
   return null;
 }
 
-function growHist(need) {
+function growHist(need, limit) {
   let len = HIST.length;
   while (len < need) len *= 2;
+  // Past 64M entries, grow no more than needed plus a quarter (a full doubling there costs 256 MB at a time), and
+  // never past the limit.
+  if (len > 1 << 26 && len > need + (need >> 2)) len = need + (need >> 2);
+  if (limit > 0 && len > limit) len = limit;
   const h = new Int32Array(len);
   h.set(HIST);
   HIST = h;
@@ -695,7 +730,15 @@ export function run(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
   const segs = search(a.subarray(prefix, n - suffix), n - prefix - suffix, b.subarray(prefix, m - suffix), m - prefix - suffix, idCount);
+  // A diff too large for the rows' memory (see HIST_HARD), which pruning could not make small: the reference's own
+  // answer, which needs far less memory (and far more time).
+  if (segs === undefined) return referencePatch(input);
   return patch(changes(segs, prefix, n, m, suffix), pa, pb, n, m, bareA ? n - 1 : -1, bareB ? m - 1 : -1);
+}
+
+/** The reference's answer, its module loaded on first use only (require of an ES module, node 22.12 and later). */
+function referencePatch(input) {
+  return createRequire(import.meta.url)('./vendor/makefun-diff/index.js').diffPatch(input);
 }
 
 /** The patch of the change runs ch (old text's parts pa, n lines; new's pb, m lines; bareAt a bare last line or -1). */

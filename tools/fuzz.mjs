@@ -1,5 +1,5 @@
 // Fuzz solve.js against the vendored reference makefun-diff 1.0.0 (vendor/makefun-diff/index.js).
-// node tools/fuzz.mjs [small] [generator-cases] [seed] [medium]
+// node tools/fuzz.mjs [small] [generator-cases] [seed] [medium] [skewed]
 // Generator cases are drawn by the competition's own generator, read from its kit (MAKEFUN_KIT, by default
 // ~/.makefun/kits/diff-speed-01-run-20261126-kit); without the kit they are skipped.
 import { existsSync } from 'node:fs';
@@ -96,6 +96,30 @@ for (let it = 0; it < MED; it++) {
   check(input, `medium ${it}`);
 }
 console.log('medium ok', MED);
+
+// Skewed gaps: shared unique lines (anchors) with, between some of them, a few lines on one side against thousands
+// on the other, or two long gaps of different lines, so bounds() meets gaps that are costly to diff exactly.
+const SKEW = Number(process.argv[6] ?? 30);
+for (let it = 0; it < SKEW; it++) {
+  const old = [];
+  const neu = [];
+  const anchors = ri(5, 30);
+  for (let i = 0; i < anchors; i++) {
+    const kind = ri(0, 5);
+    const big = ri(500, it % 5 === 0 ? 8000 : 3000);
+    const fill = (out, len, tag) => { for (let j = 0; j < len; j++) out.push(rnd() < 0.3 ? REP[ri(0, 4)] : `${tag}${ri(0, 1e6)}`); };
+    if (kind === 0) { fill(old, ri(0, 3), 'o'); fill(neu, big, 'n'); }
+    else if (kind === 1) { fill(old, big, 'o'); fill(neu, ri(0, 3), 'n'); }
+    else if (kind === 2) { fill(old, ri(1000, 2500), 'o'); fill(neu, ri(1000, 2500), 'n'); }
+    else if (kind === 3) { const t = []; fill(t, ri(0, 300), 's'); old.push(...t); neu.push(...t, ...(rnd() < 0.5 ? [`x${i}`] : [])); }
+    else { fill(old, ri(0, 5), 'o'); fill(neu, ri(0, 5), 'n'); }
+    old.push(`A${it}_${i}`);
+    neu.push(`A${it}_${i}`);
+  }
+  const input = rnd() < 0.5 ? { old: old.join('\n'), new: neu.join('\n') + '\n' } : { old: neu.join('\n') + '\n', new: old.join('\n') };
+  check(input, `skewed ${it}`);
+}
+console.log('skewed ok', SKEW);
 
 for (let i = 0; i < BIG; i++) {
   const seed = (s.toString(16) + i.toString(16)).padStart(64, '0').slice(-64);

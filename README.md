@@ -14,14 +14,14 @@ An entry for the make.fun bounty [diff-speed-01-run-20261126](https://make.fun/b
   `--no-incremental-marking` (as the house baseline does), and `--no-turbofan` on node 26 and later. On node 26 the
   Turbofan compiles cost more CPU than they save in a run this short; on node 22 they pay, so there it stays on.
 - `solve.js`: the solver, dependency-free.
-- `vendor/makefun-diff/`: the reference makefun-diff 1.0.0 (make.fun, MIT; LICENSE and NOTICE inside). Only the
-  fuzzer uses it.
+- `vendor/makefun-diff/`: the reference makefun-diff 1.0.0 (make.fun, MIT; LICENSE and NOTICE inside). The fuzzer
+  compares against it, and `solve.js` loads it only for a diff too large for its own search's memory (below).
 - `tools/fuzz.mjs`: compares `solve.js` with the reference on random small cases (tiny alphabets, every kind of line
-  ending), medium cases (mostly unique lines, repeated lines, moved blocks, swaps, CRLF) and cases drawn by the
-  competition's generator, which it reads from the kit.
+  ending), medium cases (mostly unique lines, repeated lines, moved blocks, swaps, CRLF), skewed cases (anchors with
+  gaps of a few lines against thousands) and cases drawn by the competition's generator, which it reads from the kit.
 
 ```
-node tools/fuzz.mjs [small] [generator-cases] [seed] [medium]
+node tools/fuzz.mjs [small] [generator-cases] [seed] [medium] [skewed]
 ```
 
 ## How solve.js works
@@ -41,6 +41,11 @@ node tools/fuzz.mjs [small] [generator-cases] [seed] [medium]
    - Row d keeps only diagonals within U - d of the end's, and drops outer cells with d + h(P) > U.
 
    The proof that every cell the result depends on stays exact is in the comment above `search()`.
+5. Costs stay bounded. The gap diffs behind U stop at 2000 edits (a gap of 1 line against 200000 takes no time), and
+   the rows' memory is capped: an unpruned search past 128 MB of rows gets the bounds after all, and one past 256 MB
+   (only texts with almost nothing in common, tens of thousands of lines long, where the reference itself is near the
+   10 s budget) hands its case to the reference, which needs far less memory. Rows grown past 32 MB are released
+   after their case.
 
 On the practice set, in a 1-CPU node 26 container on the development machine, the whole program takes about 0.32 s
 of CPU against about 2.0 s for makefun-diff 1.0.0 (an empty program takes about 0.10 s).
